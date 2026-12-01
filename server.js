@@ -1,253 +1,212 @@
-const admin = require('firebase-admin');
+require('dotenv').config();
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const express = require('express');
+const cors = require('cors');
+const compression = require('compression');
+const { randomUUID } = require('crypto');
+const { requireAdmin } = require('./middleware/auth');
+const { getFirebaseDb } = require('./config/firebase');
+const { getSupabase } = require('./config/supabase');
+const { runPersistentDiscovery, isQuotaError } = require('./services/firestoreDiscovery');
 
-function errorCode(error) {
-  const raw = error?.code ?? error?.errorInfo?.code;
-  if (typeof raw === 'number') return raw;
-  if (typeof raw === 'string') {
-    const match = raw.match(/(?:^|\s)(\d{1,2})(?:\s|$)/);
-    if (match) return Number(match[1]);
-    const names = {
-      RESOURCE_EXHAUSTED: 8,
-      DEADLINE_EXCEEDED: 4,
-      ABORTED: 10,
-      UNAVAILABLE: 14,
-      INTERNAL: 13
-    };
-    for (const [name, code] of Object.entries(names)) {
-      if (raw.includes(name)) return code;
-    }
+const app = express();
+const activeJobs = new Set();
+app.use(cors());
+app.use(compression());
+app.use(express.json({ limit: '1mb' }));
+
+app.get('/', (_req, res) => {
+  res.json({ ok: true, service: 'firestore-to-supabase', status: 'running' });
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'firestore-to-supabase' });
+});
+
+app.get('/api/connections/test', requireAdmin, async (_req, res) => {
+  const result = {
+    firebase: { configured: false, connected: false },
+    supabase: { configured: false, connected: false }
+  };
+
+  try {
+    const db = getFirebaseDb();
+    result.firebase.configured = true;
+    await db.listCollections();
+    result.firebase.connected = true;
+  } catch (error) {
+    result.firebase.error = safeMessage(error);
   }
-  const message = error?.message || '';
-  if (message.includes('RESOURCE_EXHAUSTED') || message.includes('Quota exceeded')) return 8;
-  if (message.includes('DEADLINE_EXCEEDED')) return 4;
-  if (message.includes('UNAVAILABLE')) return 14;
-  return null;
-}
 
-function isQuotaError(error) {
-  return errorCode(error) === 8 || /quota exceeded|resource_exhausted/i.test(error?.message || '');
-}
+  try {
+    const supabase = getSupabase();
+    result.supabase.configured = true;
+    const { error } = await supabase.from('migration_jobs').select('id').limit(1);
+    if (error) throw error;
+    const { error: discoveryError } = await supabase.from('discovery_runs').select('id').limit(1);
+    if (discoveryError) throw discoveryError;
+    result.supabase.connected = true;
+  } catch (error) {
+    result.supabase.error = safeMessage(error);
+  }
 
-async function withFirestoreRetry(operation, label) {
-  const maxAttempts = Math.max(1, Number(process.env.DISCOVERY_RETRY_ATTEMPTS || 5));
-  for (let attempt = 1; ; attempt += 1) {
+  const ok = result.firebase.connected && result.supabase.connected;
+  res.status(ok ? 200 : 503).json({ ok, connections: result });
+});
+
+async function executeDiscovery(jobId) {
+  if (activeJobs.has(jobId)) return;
+  activeJobs.add(jobId);
+  const supabase = getSupabase();
+  try {
+    console.log(`[Discovery ${jobId}] Starting/resuming durable scan`);
+    const counts = await runPersistentDiscovery(getFirebaseDb(), supabase, jobId, {
+      onProgress: (progress) => {
+        console.log(`[Discovery ${jobId}] ${progress.status}: collections=${progress.collectionCount}, documents=${progress.totalDocuments}, scanned=${progress.scannedDocuments}, current=${progress.currentCollection || '(none)'}`);
+      }
+    });
+    console.log(`[Discovery ${jobId}] Completed: ${counts.collectionCount} collections, ${counts.totalDocuments} documents`);
+  } catch (error) {
+    const quota = isQuotaError(error);
+    const status = quota ? 'paused' : 'failed';
+    const message = safeMessage(error);
+    console.error(`[Discovery ${jobId}] ${status}: ${message}`);
     try {
-      return await operation();
-    } catch (error) {
-      const code = errorCode(error);
-      const retryable = [4, 8, 10, 13, 14].includes(code);
-      if (!retryable || attempt >= maxAttempts) {
-        error.isQuotaError = isQuotaError(error);
-        throw error;
+      await supabase.from('discovery_runs').update({
+        status,
+        error: message,
+        updated_at: new Date().toISOString()
+      }).eq('id', jobId);
+      const { data: current } = await supabase.from('discovery_runs')
+        .select('current_collection').eq('id', jobId).single();
+      if (current?.current_collection) {
+        await supabase.from('discovery_collections').update({ last_error: message })
+          .eq('job_id', jobId).eq('collection_path', current.current_collection);
       }
-      const base = Math.min(30000, 1000 * (2 ** (attempt - 1)));
-      const jitter = Math.floor(Math.random() * 500);
-      const waitMs = base + jitter;
-      console.warn(`[Discovery] ${label} failed (attempt ${attempt}/${maxAttempts}, code=${code}); retrying in ${waitMs}ms`);
-      await sleep(waitMs);
+    } catch (saveError) {
+      console.error(`[Discovery ${jobId}] Could not save failure state: ${safeMessage(saveError)}`);
     }
+  } finally {
+    activeJobs.delete(jobId);
   }
 }
 
-async function must(result, context) {
-  if (result.error) throw new Error(`${context}: ${result.error.message}`);
-  return result.data;
-}
-
-async function getRun(supabase, jobId) {
-  const data = await must(
-    await supabase.from('discovery_runs').select('*').eq('id', jobId).single(),
-    'Could not load discovery job'
-  );
-  return data;
-}
-
-async function updateRun(supabase, jobId, values) {
-  await must(
-    await supabase.from('discovery_runs').update({ ...values, updated_at: new Date().toISOString() }).eq('id', jobId),
-    'Could not update discovery job'
-  );
-}
-
-async function refreshRunCounts(supabase, jobId, extra = {}) {
-  const rows = await must(
-    await supabase.from('discovery_collections')
-      .select('collection_path, document_count, status')
-      .eq('job_id', jobId),
-    'Could not refresh discovery counts'
-  );
-  const totalDocuments = rows.reduce((sum, row) => sum + Number(row.document_count || 0), 0);
-  const collectionCount = rows.length;
-  await updateRun(supabase, jobId, {
-    collection_count: collectionCount,
-    total_documents: totalDocuments,
-    scanned_documents: totalDocuments,
-    ...extra
-  });
-  return { collectionCount, totalDocuments, scannedDocuments: totalDocuments };
-}
-
-async function seedRootCollections(db, supabase, run) {
-  const roots = await withFirestoreRetry(() => db.listCollections(), 'list root collections');
-  if (roots.length) {
-    const rows = roots.map((collection) => ({
-      job_id: run.id,
-      collection_path: collection.path,
-      depth: 0,
-      status: 'pending',
-      last_document_id: null,
-      document_count: 0
-    }));
-    await must(
-      await supabase.from('discovery_collections').upsert(rows, {
-        onConflict: 'job_id,collection_path',
-        ignoreDuplicates: true
-      }),
-      'Could not save root collections'
-    );
+app.post('/api/discovery/start', requireAdmin, async (req, res) => {
+  const maxDepth = Number(req.body?.maxDepth ?? 20);
+  if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > 50) {
+    return res.status(400).json({ error: 'maxDepth must be an integer between 0 and 50.' });
   }
 
-  // Mark initialization only after root rows are safely persisted. If the
-  // process stops before this update, repeating the upsert is harmless.
-  await updateRun(supabase, run.id, {
-    root_collection_count: roots.length,
-    root_initialized: true,
-    status: 'scanning',
-    current_collection: null
-  });
-  console.log(`[Discovery ${run.id}] Root collections found: ${roots.length}`);
-}
+  try {
+    const supabase = getSupabase();
+    const jobId = randomUUID();
+    const { error } = await supabase.from('discovery_runs').insert({
+      id: jobId,
+      source_project: process.env.FIREBASE_PROJECT_ID || 'unknown',
+      status: 'queued',
+      max_depth: maxDepth,
+      root_initialized: false,
+      root_collection_count: null,
+      collection_count: 0,
+      total_documents: 0,
+      scanned_documents: 0,
+      current_collection: null,
+      error: null
+    });
+    if (error) throw error;
 
-async function saveChildCollections(supabase, jobId, parentDepth, childCollections, maxDepth) {
-  if (parentDepth >= maxDepth || childCollections.length === 0) return;
-  const rows = childCollections.map((collection) => ({
-    job_id: jobId,
-    collection_path: collection.path,
-    depth: parentDepth + 1,
-    status: 'pending',
-    last_document_id: null,
-    document_count: 0
-  }));
-  await must(
-    await supabase.from('discovery_collections').upsert(rows, {
-      onConflict: 'job_id,collection_path',
-      ignoreDuplicates: true
-    }),
-    'Could not queue subcollections'
-  );
-}
+    res.status(202).json({
+      ok: true,
+      message: 'Discovery job created. Progress is saved in Supabase and can resume after a restart.',
+      jobId,
+      statusUrl: `/api/discovery/${jobId}`
+    });
+    setImmediate(() => executeDiscovery(jobId));
+  } catch (error) {
+    console.error('Could not create discovery job:', safeMessage(error));
+    res.status(503).json({ ok: false, error: safeMessage(error) });
+  }
+});
 
-async function scanOneCollection(db, supabase, jobId, initialRow, maxDepth, options) {
-  const pageSize = Math.min(200, Math.max(10, Number(process.env.DISCOVERY_PAGE_SIZE || 100)));
-  const requestDelayMs = Math.max(0, Number(process.env.DISCOVERY_REQUEST_DELAY_MS || 150));
-  let row = initialRow;
-  const collectionRef = db.collection(row.collection_path);
-
-  await must(
-    await supabase.from('discovery_collections')
-      .update({ status: 'scanning', last_error: null })
-      .eq('job_id', jobId)
-      .eq('collection_path', row.collection_path),
-    'Could not mark collection as scanning'
-  );
-  await updateRun(supabase, jobId, { current_collection: row.collection_path, status: 'scanning' });
-
-  while (true) {
-    let query = collectionRef
-      .orderBy(admin.firestore.FieldPath.documentId())
-      .limit(pageSize);
-    if (row.last_document_id) query = query.startAfter(row.last_document_id);
-
-    const snapshot = await withFirestoreRetry(() => query.get(), `read page ${row.collection_path}`);
-    if (snapshot.empty) break;
-
-    for (const doc of snapshot.docs) {
-      if (row.depth < maxDepth) {
-        const children = await withFirestoreRetry(
-          () => doc.ref.listCollections(),
-          `list subcollections for ${doc.ref.path}`
-        );
-        await saveChildCollections(supabase, jobId, row.depth, children, maxDepth);
-        if (requestDelayMs) await sleep(requestDelayMs);
-      }
-
-      // Cursor and count are saved together in one row. If a restart happens,
-      // the same document is either safely repeated or the cursor has advanced.
-      row = {
-        ...row,
-        last_document_id: doc.id,
-        document_count: Number(row.document_count || 0) + 1
-      };
-      await must(
-        await supabase.from('discovery_collections').update({
-          last_document_id: row.last_document_id,
-          document_count: row.document_count,
-          status: 'scanning',
-          last_error: null
-        }).eq('job_id', jobId).eq('collection_path', row.collection_path),
-        `Could not checkpoint ${row.collection_path}`
-      );
+app.post('/api/discovery/:jobId/resume', requireAdmin, async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { data: job, error } = await supabase.from('discovery_runs')
+      .select('id,status').eq('id', req.params.jobId).single();
+    if (error || !job) return res.status(404).json({ ok: false, error: 'Discovery job not found.' });
+    if (!['paused', 'failed', 'scanning', 'queued'].includes(job.status)) {
+      return res.status(409).json({ ok: false, error: `This job cannot be resumed from status ${job.status}.` });
     }
-
-    const counts = await refreshRunCounts(supabase, jobId, {
-      current_collection: row.collection_path,
-      status: 'scanning'
-    });
-    options.onProgress?.({
-      currentCollection: row.collection_path,
-      ...counts,
-      status: 'scanning'
-    });
-    console.log(`[Discovery ${jobId}] ${row.collection_path}: ${row.document_count} documents; total scanned ${counts.scannedDocuments}`);
-
-    if (snapshot.size < pageSize) break;
+    if (activeJobs.has(job.id)) {
+      return res.status(409).json({ ok: false, error: 'This job is already running.' });
+    }
+    await supabase.from('discovery_runs').update({ status: 'queued', error: null, updated_at: new Date().toISOString() }).eq('id', job.id);
+    res.status(202).json({ ok: true, message: 'Discovery resume requested from its last saved checkpoint.', jobId: job.id });
+    setImmediate(() => executeDiscovery(job.id));
+  } catch (error) {
+    res.status(503).json({ ok: false, error: safeMessage(error) });
   }
+});
 
-  await must(
-    await supabase.from('discovery_collections').update({ status: 'completed', last_error: null })
-      .eq('job_id', jobId).eq('collection_path', row.collection_path),
-    `Could not complete ${row.collection_path}`
-  );
+app.get('/api/discovery/:jobId', requireAdmin, async (req, res) => {
+  try {
+    const supabase = getSupabase();
+    const { data: job, error } = await supabase.from('discovery_runs')
+      .select('*').eq('id', req.params.jobId).single();
+    if (error || !job) return res.status(404).json({ ok: false, error: 'Discovery job not found.' });
+
+    const { data: collections, error: collectionsError } = await supabase.from('discovery_collections')
+      .select('collection_path,depth,document_count,status,last_document_id,last_error')
+      .eq('job_id', job.id)
+      .order('collection_path', { ascending: true });
+    if (collectionsError) throw collectionsError;
+
+    res.json({
+      ok: !['failed', 'paused'].includes(job.status),
+      jobId: job.id,
+      status: job.status,
+      maxDepth: job.max_depth,
+      rootCollectionCount: job.root_collection_count,
+      collectionCount: job.collection_count,
+      totalDocuments: job.total_documents,
+      scannedDocuments: job.scanned_documents,
+      currentCollection: job.current_collection,
+      startedAt: job.created_at,
+      updatedAt: job.updated_at,
+      completedAt: job.completed_at,
+      error: job.error,
+      collections: job.status === 'completed' ? collections : undefined,
+      partialCollections: job.status === 'completed' ? undefined : collections
+    });
+  } catch (error) {
+    res.status(503).json({ ok: false, error: safeMessage(error) });
+  }
+});
+
+app.use((err, _req, res, _next) => {
+  console.error('Unhandled application error:', safeMessage(err));
+  res.status(500).json({ error: 'Internal server error.' });
+});
+
+function safeMessage(error) {
+  return error?.message || 'Unknown error';
 }
 
-async function runPersistentDiscovery(db, supabase, jobId, options = {}) {
-  let run = await getRun(supabase, jobId);
-  const maxDepth = Number(run.max_depth);
-
-  await updateRun(supabase, jobId, { status: 'scanning', error: null, completed_at: null });
-  if (!run.root_initialized) {
-    await seedRootCollections(db, supabase, run);
-    run = await getRun(supabase, jobId);
+async function recoverInterruptedJobs() {
+  try {
+    const supabase = getSupabase();
+    const { data, error } = await supabase.from('discovery_runs')
+      .select('id').in('status', ['queued', 'scanning']);
+    if (error) throw error;
+    for (const job of data || []) setImmediate(() => executeDiscovery(job.id));
+    if (data?.length) console.log(`[Discovery] Recovering ${data.length} unfinished job(s)`);
+  } catch (error) {
+    console.error('[Discovery] Startup recovery skipped:', safeMessage(error));
   }
-
-  while (true) {
-    const pending = await must(
-      await supabase.from('discovery_collections')
-        .select('*')
-        .eq('job_id', jobId)
-        .in('status', ['pending', 'scanning'])
-        .order('depth', { ascending: true })
-        .order('collection_path', { ascending: true })
-        .limit(1),
-      'Could not load next collection'
-    );
-    if (!pending.length) break;
-    await scanOneCollection(db, supabase, jobId, pending[0], maxDepth, options);
-  }
-
-  const counts = await refreshRunCounts(supabase, jobId, {
-    status: 'completed',
-    current_collection: null,
-    completed_at: new Date().toISOString(),
-    error: null
-  });
-  return counts;
 }
 
-module.exports = {
-  runPersistentDiscovery,
-  isQuotaError,
-  errorCode
-};
+const port = Number(process.env.PORT || 3000);
+app.listen(port, '0.0.0.0', () => {
+  console.log(`Firestore-to-Supabase service listening on port ${port}`);
+  recoverInterruptedJobs();
+});
