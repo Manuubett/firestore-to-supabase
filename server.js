@@ -7,8 +7,13 @@ const { requireAdmin } = require("./middleware/auth");
 const { getFirebaseDb } = require("./config/firebase");
 const { getSupabase } = require("./config/supabase");
 const { discoverFirestore } = require("./services/firestoreDiscovery");
+const { randomUUID } = require("crypto");
 
 const app = express();
+
+// Discovery jobs are held in memory for this service process. If Render restarts,
+// an interrupted discovery can be safely started again because discovery is read-only.
+const discoveryJobs = new Map();
 app.use(cors());
 app.use(compression());
 app.use(express.json({ limit: "1mb" }));
@@ -54,21 +59,98 @@ app.get("/api/connections/test", requireAdmin, async (_req, res) => {
   res.status(ok ? 200 : 503).json({ ok, connections: result });
 });
 
-// Discovery is read-only. It does not write to or delete from Firestore.
+// Start discovery in the background so the HTTP request returns immediately.
+// Discovery is read-only; it does not write to or delete from Firestore.
 app.post("/api/discovery/start", requireAdmin, async (req, res) => {
-  try {
-    const maxDepth = Number(req.body?.maxDepth ?? 20);
-    if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > 50) {
-      return res.status(400).json({
-        error: "maxDepth must be an integer between 0 and 50."
-      });
-    }
-
-    const result = await discoverFirestore(getFirebaseDb(), { maxDepth });
-    res.json({ ok: true, ...result });
-  } catch (error) {
-    res.status(500).json({ ok: false, error: safeMessage(error) });
+  const maxDepth = Number(req.body?.maxDepth ?? 20);
+  if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > 50) {
+    return res.status(400).json({
+      error: "maxDepth must be an integer between 0 and 50."
+    });
   }
+
+  const jobId = randomUUID();
+  const job = {
+    jobId,
+    status: "queued",
+    maxDepth,
+    collectionCount: 0,
+    totalDocuments: 0,
+    scannedDocuments: 0,
+    currentCollection: null,
+    rootCollectionCount: null,
+    startedAt: new Date().toISOString(),
+    completedAt: null,
+    result: null,
+    error: null
+  };
+  discoveryJobs.set(jobId, job);
+
+  res.status(202).json({
+    ok: true,
+    message: "Discovery started. Poll the status endpoint for progress.",
+    jobId,
+    statusUrl: `/api/discovery/${jobId}`
+  });
+
+  setImmediate(async () => {
+    try {
+      job.status = "running";
+      console.log(`[Discovery ${jobId}] Started; maxDepth=${maxDepth}`);
+      const result = await discoverFirestore(getFirebaseDb(), {
+        maxDepth,
+        onProgress: (progress) => {
+          Object.assign(job, progress);
+          console.log(
+            `[Discovery ${jobId}] ${progress.status}: collections=${progress.collectionCount}, ` +
+            `documents=${progress.totalDocuments}, scanned=${progress.scannedDocuments}, ` +
+            `current=${progress.currentCollection || "(root collections)"}`
+          );
+        }
+      });
+
+      job.status = "completed";
+      job.result = result;
+      job.collectionCount = result.collectionCount;
+      job.totalDocuments = result.totalDocuments;
+      job.scannedDocuments = result.scannedDocuments;
+      job.currentCollection = null;
+      job.completedAt = new Date().toISOString();
+      console.log(`[Discovery ${jobId}] Completed: ${result.collectionCount} collections, ${result.totalDocuments} documents`);
+    } catch (error) {
+      job.status = "failed";
+      job.error = safeMessage(error);
+      job.completedAt = new Date().toISOString();
+      console.error(`[Discovery ${jobId}] Failed: ${job.error}`);
+    }
+  });
+});
+
+// Read discovery progress/results. The same ADMIN_TOKEN is required.
+app.get("/api/discovery/:jobId", requireAdmin, (req, res) => {
+  const job = discoveryJobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({
+      ok: false,
+      error: "Discovery job not found. It may have expired after a service restart."
+    });
+  }
+
+  res.json({
+    ok: job.status !== "failed",
+    jobId: job.jobId,
+    status: job.status,
+    maxDepth: job.maxDepth,
+    rootCollectionCount: job.rootCollectionCount,
+    collectionCount: job.collectionCount,
+    totalDocuments: job.totalDocuments,
+    scannedDocuments: job.scannedDocuments,
+    currentCollection: job.currentCollection,
+    startedAt: job.startedAt,
+    completedAt: job.completedAt,
+    error: job.error,
+    result: job.status === "completed" ? job.result : undefined
+  });
 });
 
 app.use((err, _req, res, _next) => {
